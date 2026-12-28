@@ -12,6 +12,7 @@ import {
 import { WeaselLogo } from './WeaselLogo';
 import { SiteFavicon } from './SiteFavicon';
 import type { BrowserTab, WindowState } from '../types/browser';
+import { weaselIpc } from '../ipc/weaselBridge';
 
 interface TopTabBarProps {
   tabs: BrowserTab[];
@@ -45,11 +46,13 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
   return (
     <div
       onMouseDown={(e) => {
+        if (weaselIpc.usesExternalPopovers) return;
         if (e.button !== 0) return;
         if ((e.target as HTMLElement).closest('.weasel-no-drag')) return;
         onStartDrag();
       }}
       onDoubleClick={(e) => {
+        if (weaselIpc.usesExternalPopovers) return;
         if ((e.target as HTMLElement).closest('.weasel-no-drag')) return;
         onToggleMaximize();
       }}

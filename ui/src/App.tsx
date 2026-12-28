@@ -1781,11 +1781,13 @@ export const App: React.FC = () => {
       {/* Top Window Titlebar / Drag Bar (Firefox-style grab handle + OS window controls) */}
       <header
         onMouseDown={(e) => {
+          if (weaselIpc.usesExternalPopovers) return;
           if (e.button !== 0) return;
           if ((e.target as HTMLElement).closest('.weasel-no-drag')) return;
           weaselIpc.send({ domain: 'window', payload: { action: 'startDrag' } });
         }}
         onDoubleClick={(e) => {
+          if (weaselIpc.usesExternalPopovers) return;
           if ((e.target as HTMLElement).closest('.weasel-no-drag')) return;
           setWindowState((s) => ({ ...s, isMaximized: !s.isMaximized }));
           weaselIpc.send({ domain: 'window', payload: { action: 'toggleMaximize' } });

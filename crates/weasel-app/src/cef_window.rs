@@ -200,6 +200,10 @@ struct CefAppState {
     popover_overlay: Option<OverlayController>,
     popover_kind: Option<String>,
     popover_bounds: Rect,
+    omnibox_view: Option<BrowserView>,
+    omnibox_overlay: Option<OverlayController>,
+    omnibox_open: bool,
+    omnibox_bounds: Rect,
     glance_panel: Option<Panel>,
     glance_overlay: Option<OverlayController>,
     glance_bounds: Rect,
@@ -252,6 +256,10 @@ impl Default for CefAppState {
             popover_overlay: None,
             popover_kind: None,
             popover_bounds: HIDDEN_POPOVER_RECT,
+            omnibox_view: None,
+            omnibox_overlay: None,
+            omnibox_open: false,
+            omnibox_bounds: HIDDEN_POPOVER_RECT,
             glance_panel: None,
             glance_overlay: None,
             glance_bounds: Rect {
@@ -775,6 +783,8 @@ fn sync_cef_layout_and_tabs() {
         glance_view: Option<BrowserView>,
         popover_overlay: Option<OverlayController>,
         popover_open: bool,
+        omnibox_overlay: Option<OverlayController>,
+        omnibox_open: bool,
         tab_views: Vec<(String, BrowserView)>,
         active_tab_id: String,
         is_fullscreen: bool,
@@ -783,6 +793,7 @@ fn sync_cef_layout_and_tabs() {
         tab_rect: Rect,
         glance_rect: Option<Rect>,
         popover_rect: Rect,
+        omnibox_rect: Rect,
         draggable_regions: Vec<DraggableRegion>,
     }
 
@@ -856,7 +867,7 @@ fn sync_cef_layout_and_tabs() {
                     width: 350,
                     height: 318,
                 },
-                "omnibox" | "password" => st.popover_bounds.clone(),
+                "password" => st.popover_bounds.clone(),
                 _ => Rect {
                     x: pop_x,
                     y: 46,
@@ -870,6 +881,13 @@ fn sync_cef_layout_and_tabs() {
             HIDDEN_POPOVER_RECT
         };
         let popover_open = !st.is_fullscreen && st.popover_kind.is_some();
+
+        let omnibox_open = !st.is_fullscreen && st.omnibox_open;
+        let omnibox_rect = if omnibox_open {
+            st.omnibox_bounds.clone()
+        } else {
+            HIDDEN_POPOVER_RECT
+        };
 
         let draggable_regions = if !st.ui_draggable_regions.is_empty() {
             st.ui_draggable_regions.clone()
@@ -898,6 +916,8 @@ fn sync_cef_layout_and_tabs() {
             glance_view: st.glance_view.clone(),
             popover_overlay: st.popover_overlay.clone(),
             popover_open,
+            omnibox_overlay: st.omnibox_overlay.clone(),
+            omnibox_open,
             tab_views: st
                 .tab_views
                 .iter()
@@ -910,6 +930,7 @@ fn sync_cef_layout_and_tabs() {
             tab_rect,
             glance_rect,
             popover_rect,
+            omnibox_rect,
             draggable_regions,
         })
     });
@@ -930,6 +951,14 @@ fn sync_cef_layout_and_tabs() {
             }
             if po.is_visible() != 0 {
                 po.set_visible(0);
+            }
+        }
+        if let Some(ref oo) = plan.omnibox_overlay {
+            if !rect_eq(&oo.bounds(), &HIDDEN_POPOVER_RECT) {
+                oo.set_bounds(Some(&HIDDEN_POPOVER_RECT));
+            }
+            if oo.is_visible() != 0 {
+                oo.set_visible(0);
             }
         }
         if let Some(ref go) = plan.glance_overlay {
@@ -1039,6 +1068,27 @@ fn sync_cef_layout_and_tabs() {
             }
         }
     }
+
+    if let Some(ref oo) = plan.omnibox_overlay {
+        if plan.omnibox_open {
+            if !rect_eq(&oo.bounds(), &plan.omnibox_rect) {
+                oo.set_bounds(Some(&plan.omnibox_rect));
+            }
+            if oo.is_visible() == 0 {
+                oo.set_visible(1);
+            } else if raised_lower_overlay {
+                oo.set_visible(0);
+                oo.set_visible(1);
+            }
+        } else {
+            if !rect_eq(&oo.bounds(), &HIDDEN_POPOVER_RECT) {
+                oo.set_bounds(Some(&HIDDEN_POPOVER_RECT));
+            }
+            if oo.is_visible() != 0 {
+                oo.set_visible(0);
+            }
+        }
+    }
 }
 
 /// Computes `(frame_rect, web_content_rect)` for the centered Glance floating preview.
@@ -1104,6 +1154,8 @@ fn open_glance_preview(raw_url: &str) {
     let (existing_gv, glance_panel_opt, win_opt) = CEF_STATE.with(|c| {
         let mut st = c.borrow_mut();
         st.popover_kind = None;
+        st.omnibox_open = false;
+        st.omnibox_bounds = HIDDEN_POPOVER_RECT;
         st.glance_url = Some(url.to_string());
         (st.glance_view.clone(), st.glance_panel.clone(), st.window.clone())
     });
@@ -1427,6 +1479,122 @@ fn show_floating_popover(kind: &str, dx: i32, dy: i32, w: i32, h: i32) {
     }
 }
 
+fn hide_omnibox_popover() {
+    let (ov_opt, oo_opt) = CEF_STATE.with(|cell| {
+        let Ok(mut st) = cell.try_borrow_mut() else {
+            return (None, None);
+        };
+        st.omnibox_open = false;
+        st.omnibox_bounds = HIDDEN_POPOVER_RECT;
+        (st.omnibox_view.clone(), st.omnibox_overlay.clone())
+    });
+    if let Some(ov) = ov_opt {
+        if let Some(browser) = ov.browser() {
+            if let Some(frame) = browser.main_frame() {
+                let code = CefString::from("window.__WEASEL_POPOVER_HIDE__?.();");
+                let u = CefString::from("");
+                frame.execute_java_script(Some(&code), Some(&u), 0);
+            }
+        }
+    }
+    if let Some(oo) = oo_opt {
+        if !rect_eq(&oo.bounds(), &HIDDEN_POPOVER_RECT) {
+            oo.set_bounds(Some(&HIDDEN_POPOVER_RECT));
+        }
+        if oo.is_visible() != 0 {
+            oo.set_visible(0);
+        }
+    }
+}
+
+fn show_omnibox_popover(dx: i32, dy: i32, w: i32, h: i32, payload: &Value) {
+    set_popover_state_field("omnibox", payload.clone());
+    let target = Rect {
+        x: dx.max(0),
+        y: dy.max(0),
+        width: w,
+        height: h,
+    };
+
+    let (port, bounds_changed, existing_view, existing_overlay, main_win) = CEF_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let changed = !st.omnibox_open || !rect_eq(&st.omnibox_bounds, &target);
+        st.omnibox_bounds = target.clone();
+        st.omnibox_open = true;
+        (
+            st.server_port,
+            changed,
+            st.omnibox_view.clone(),
+            st.omnibox_overlay.clone(),
+            st.window.clone(),
+        )
+    });
+
+    if let Some(ov) = existing_view {
+        if ov.is_visible() == 0 {
+            ov.set_visible(1);
+        }
+        if let Some(oo) = existing_overlay {
+            if !rect_eq(&oo.bounds(), &target) {
+                oo.set_bounds(Some(&target));
+            }
+            if oo.is_visible() == 0 {
+                oo.set_visible(1);
+            }
+        }
+        if let Some(browser) = ov.browser() {
+            if bounds_changed {
+                if let Some(host) = browser.host() {
+                    host.was_resized();
+                    host.invalidate(PaintElementType::VIEW);
+                }
+            }
+            if let Some(frame) = browser.main_frame() {
+                let js = format!("window.__WEASEL_OMNIBOX_UPDATE__?.({});", payload);
+                let code = CefString::from(js.as_str());
+                let u = CefString::from("");
+                frame.execute_java_script(Some(&code), Some(&u), 0);
+            }
+        }
+        return;
+    }
+
+    let boot = crate::server::ui_bootstrap_secret();
+    let url_str = format!("http://127.0.0.1:{port}/?popover=omnibox&ui_boot={boot}");
+    let mut client = WeaselUiClient::new();
+    let u = CefString::from(url_str.as_str());
+    let browser_settings = BrowserSettings {
+        background_color: 0,
+        ..Default::default()
+    };
+    let mut bv_delegate = WeaselOmniboxViewDelegate::new();
+    if let Some(bv) = cef::browser_view_create(
+        Some(&mut client),
+        Some(&u),
+        Some(&browser_settings),
+        None,
+        None,
+        Some(&mut bv_delegate),
+    ) {
+        bv.set_background_color(0);
+        // can_activate = 0: overlay receives pointer clicks without stealing keyboard focus
+        // from TopAddressBar's <input> inside ui_view.
+        let overlay = main_win.as_ref().and_then(|win| {
+            let mut view: View = (&bv).into();
+            win.add_overlay_view(Some(&mut view), DockingMode::CUSTOM, 0)
+        });
+        if let Some(ref oo) = overlay {
+            oo.set_bounds(Some(&target));
+            oo.set_visible(1);
+        }
+        CEF_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.omnibox_view = Some(bv);
+            st.omnibox_overlay = overlay;
+        });
+    }
+}
+
 fn show_password_popover_at_top(h: i32) {
     let w = 304;
     let main_w = CEF_STATE.with(|c| {
@@ -1723,19 +1891,11 @@ fn handle_cef_ipc_on_ui(cmd: IpcCommand) {
     match cmd {
         IpcCommand::Window(win_cmd) => match win_cmd {
             WindowCommand::StartDrag => {
-                #[cfg(target_os = "linux")]
-                {
-                    let xid = CEF_STATE.with(|c| {
-                        c.borrow()
-                            .window
-                            .as_ref()
-                            .map(|w| w.window_handle() as u64)
-                            .unwrap_or(0)
-                    });
-                    if xid != 0 {
-                        start_linux_x11_window_drag(xid);
-                    }
-                }
+                // In CEF Views mode, frameless window dragging is handled natively by
+                // Chromium's CaptionlessFrameView -> HTCAPTION -> WindowEventFilterLinux
+                // via `CefWindow::set_draggable_regions` on Chromium's own X11/Wayland
+                // connection. Sending a manual _NET_WM_MOVERESIZE from a second X11
+                // display connection conflicts with Chromium's active pointer grab.
             }
             WindowCommand::Minimize => {
                 CEF_STATE.with(|c| {
@@ -1844,77 +2004,17 @@ fn handle_cef_ipc_on_ui(cmd: IpcCommand) {
                         "selectedIndex": selected_index,
                         "suggestions": suggestions,
                     });
-                    set_popover_state_field("omnibox", payload.clone());
                     let dx = x.round() as i32;
                     let dy = y.round() as i32;
                     let dw = width.round().max(240.0) as i32;
                     let dh = height.round().max(52.0) as i32;
-                    let (already_omnibox, pv_opt, po_opt) = CEF_STATE.with(|c| {
-                        let st = c.borrow();
-                        (
-                            st.popover_kind.as_deref() == Some("omnibox"),
-                            st.popover_view.clone(),
-                            st.popover_overlay.clone(),
-                        )
-                    });
-                    if already_omnibox {
-                        let target = Rect {
-                            x: dx.max(0),
-                            y: dy.max(0),
-                            width: dw,
-                            height: dh,
-                        };
-                        let bounds_changed = CEF_STATE.with(|c| {
-                            let mut st = c.borrow_mut();
-                            let changed = !rect_eq(&st.popover_bounds, &target);
-                            st.popover_bounds = target.clone();
-                            changed
-                        });
-                        if bounds_changed {
-                            if let Some(po) = po_opt {
-                                if !rect_eq(&po.bounds(), &target) {
-                                    po.set_bounds(Some(&target));
-                                }
-                            }
-                        }
-                        if let Some(pv) = pv_opt {
-                            if pv.is_visible() == 0 {
-                                pv.set_visible(1);
-                            }
-                            if let Some(browser) = pv.browser() {
-                                if bounds_changed {
-                                    if let Some(host) = browser.host() {
-                                        host.was_resized();
-                                        host.invalidate(PaintElementType::VIEW);
-                                    }
-                                }
-                                if let Some(frame) = browser.main_frame() {
-                                    let js = format!("window.__WEASEL_OMNIBOX_UPDATE__?.({});", payload);
-                                    let code = CefString::from(js.as_str());
-                                    let u = CefString::from("");
-                                    frame.execute_java_script(Some(&code), Some(&u), 0);
-                                }
-                            }
-                        }
-                    } else {
-                        show_floating_popover("omnibox", dx, dy, dw, dh);
-                        if let Some(pv) = pv_opt {
-                            if let Some(browser) = pv.browser() {
-                                if let Some(frame) = browser.main_frame() {
-                                    let js = format!("window.__WEASEL_OMNIBOX_UPDATE__?.({});", payload);
-                                    let code = CefString::from(js.as_str());
-                                    let u = CefString::from("");
-                                    frame.execute_java_script(Some(&code), Some(&u), 0);
-                                }
-                            }
-                        }
-                    }
+                    show_omnibox_popover(dx, dy, dw, dh, &payload);
                 } else {
-                    hide_floating_popover_if_kind("omnibox");
+                    hide_omnibox_popover();
                 }
             }
             WindowCommand::OmniboxPopoverSelect { value } => {
-                hide_floating_popover_if_kind("omnibox");
+                hide_omnibox_popover();
                 let detail = serde_json::to_string(&value).unwrap_or_else(|_| "\"\"".to_string());
                 eval_on_ui(&format!(
                     "window.dispatchEvent(new CustomEvent('weasel-omnibox-select', {{ detail: {detail} }}));"
@@ -3645,30 +3745,39 @@ wrap_drag_handler! {
                 return;
             };
             let bid = browser.identifier();
-            let list: Vec<DraggableRegion> = regions.map(|r| r.to_vec()).unwrap_or_default();
-            let win_to_apply = CEF_STATE.with(|c| {
+            let raw_list: Vec<DraggableRegion> = regions.map(|r| r.to_vec()).unwrap_or_default();
+            let (win_to_apply, window_regions) = CEF_STATE.with(|c| {
                 let mut st = c.borrow_mut();
-                let is_main_ui = st
-                    .ui_view
-                    .as_ref()
-                    .and_then(|v| v.browser())
-                    .map(|b| b.identifier() == bid)
-                    .unwrap_or(false);
-                if !is_main_ui {
-                    return None;
+                let ui_view = match st.ui_view.as_ref() {
+                    Some(v)
+                        if v.browser()
+                            .map(|b| b.identifier() == bid)
+                            .unwrap_or(false) =>
+                    {
+                        v.clone()
+                    }
+                    _ => return (None, Vec::new()),
+                };
+                // Convert BrowserView-relative DIP regions into Window-relative DIP coordinates
+                // (mirroring cefclient's ViewsWindow::SetDraggableRegions).
+                let ui_origin = ui_view.bounds();
+                let mut converted = raw_list;
+                for region in &mut converted {
+                    region.bounds.x += ui_origin.x;
+                    region.bounds.y += ui_origin.y;
                 }
-                st.ui_draggable_regions = list.clone();
+                st.ui_draggable_regions = converted.clone();
                 if st.is_fullscreen {
-                    None
+                    (None, converted)
                 } else {
-                    st.window.clone()
+                    (st.window.clone(), converted)
                 }
             });
             if let Some(win) = win_to_apply {
-                if list.is_empty() {
+                if window_regions.is_empty() {
                     win.set_draggable_regions(None);
                 } else {
-                    win.set_draggable_regions(Some(&list));
+                    win.set_draggable_regions(Some(&window_regions));
                 }
             }
         }
@@ -4501,7 +4610,7 @@ wrap_display_handler! {
                     };
                     st.active_tab_id == self.tab_id
                         && st.popover_kind.as_deref() != Some("password")
-                        && st.popover_kind.as_deref() != Some("omnibox")
+                        && !st.omnibox_open
                 });
                 if is_active && secure_origin && !domain.is_empty() && is_external_web_url(&trusted_url) {
                     if let Ok(storage) = weasel_storage::SqliteStorage::open_default() {
@@ -5915,6 +6024,32 @@ wrap_browser_view_delegate! {
     }
 }
 
+wrap_browser_view_delegate! {
+    struct WeaselOmniboxViewDelegate {}
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            CEF_STATE.with(|c| {
+                let st = c.borrow();
+                if !st.omnibox_open {
+                    Size { width: 1, height: 1 }
+                } else {
+                    Size {
+                        width: st.omnibox_bounds.width.max(1),
+                        height: st.omnibox_bounds.height.max(1),
+                    }
+                }
+            })
+        }
+    }
+
+    impl BrowserViewDelegate {
+        fn browser_runtime_style(&self) -> RuntimeStyle {
+            RuntimeStyle::ALLOY
+        }
+    }
+}
+
 wrap_window_delegate! {
     struct WeaselWindowDelegate {
         browser_view: std::rc::Rc<RefCell<Option<BrowserView>>>,
@@ -6073,6 +6208,39 @@ wrap_window_delegate! {
                         st.popover_overlay = po;
                     });
                 }
+
+                // 4. Dedicated non-activatable (can_activate = 0) Omnibox overlay so showing
+                //    URL suggestions never activates a child widget or steals keyboard focus
+                //    from TopAddressBar's <input> inside ui_view, while still receiving clicks.
+                let omni_url = format!("http://127.0.0.1:{port}/?popover=omnibox&ui_boot={boot}");
+                let mut omni_client = WeaselUiClient::new();
+                let omni_u = CefString::from(omni_url.as_str());
+                let omni_settings = BrowserSettings {
+                    background_color: 0,
+                    ..Default::default()
+                };
+                let mut omni_delegate = WeaselOmniboxViewDelegate::new();
+                if let Some(ov) = cef::browser_view_create(
+                    Some(&mut omni_client),
+                    Some(&omni_u),
+                    Some(&omni_settings),
+                    None,
+                    None,
+                    Some(&mut omni_delegate),
+                ) {
+                    ov.set_background_color(0);
+                    let mut oview: View = (&ov).into();
+                    let oo = window.add_overlay_view(Some(&mut oview), DockingMode::CUSTOM, 0);
+                    if let Some(ref overlay) = oo {
+                        overlay.set_bounds(Some(&HIDDEN_POPOVER_RECT));
+                        overlay.set_visible(0);
+                    }
+                    CEF_STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        st.omnibox_view = Some(ov);
+                        st.omnibox_overlay = oo;
+                    });
+                }
             }
 
             // Apply saved normal bounds after adding child views so FillLayout never resets size.
@@ -6138,6 +6306,9 @@ wrap_window_delegate! {
                 let closing = std::mem::take(&mut st.closing_views);
                 let dl_cbs = std::mem::take(&mut st.download_callbacks);
                 st.download_tab.clear();
+                let omni_ov = st.omnibox_overlay.take();
+                let omni = st.omnibox_view.take();
+                st.omnibox_open = false;
                 let pop_ov = st.popover_overlay.take();
                 let pop = st.popover_view.take();
                 st.popover_kind = None;
@@ -6150,8 +6321,8 @@ wrap_window_delegate! {
                 let ui = st.ui_view.take();
                 let win = st.window.take();
                 (
-                    tabs, orphans, closing, dl_cbs, pop_ov, pop, glance_ov, glance_p, glance,
-                    content_ov, content_p, ui, win,
+                    tabs, orphans, closing, dl_cbs, omni_ov, omni, pop_ov, pop, glance_ov,
+                    glance_p, glance, content_ov, content_p, ui, win,
                 )
             });
             drop(drained);
@@ -6339,146 +6510,6 @@ fn activate_linux_x11_window(xid: u64) {
                 raw_event.as_mut_ptr() as *mut c_void,
             );
             x_flush(dpy);
-        }
-        x_close(dpy);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn start_linux_x11_window_drag(xid: u64) {
-    use std::ffi::c_void;
-    use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong};
-
-    #[repr(C)]
-    struct XClientMessageEvent {
-        type_: c_int,
-        serial: c_ulong,
-        send_event: c_int,
-        display: *mut c_void,
-        window: c_ulong,
-        message_type: c_ulong,
-        format: c_int,
-        data: [c_long; 5],
-    }
-
-    extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
-    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-    type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
-    type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
-    type XQueryPointerFn = unsafe extern "C" fn(
-        *mut c_void,
-        c_ulong,
-        *mut c_ulong,
-        *mut c_ulong,
-        *mut c_int,
-        *mut c_int,
-        *mut c_int,
-        *mut c_int,
-        *mut c_uint,
-    ) -> c_int;
-    type XUngrabPointerFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
-    type XSendEventFn =
-        unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut c_void) -> c_int;
-    type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-    unsafe {
-        let lib = dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, 1);
-        if lib.is_null() {
-            return;
-        }
-        let open_sym = dlsym(lib, b"XOpenDisplay\0".as_ptr() as *const c_char);
-        let root_sym = dlsym(lib, b"XDefaultRootWindow\0".as_ptr() as *const c_char);
-        let atom_sym = dlsym(lib, b"XInternAtom\0".as_ptr() as *const c_char);
-        let query_sym = dlsym(lib, b"XQueryPointer\0".as_ptr() as *const c_char);
-        let ungrab_sym = dlsym(lib, b"XUngrabPointer\0".as_ptr() as *const c_char);
-        let send_sym = dlsym(lib, b"XSendEvent\0".as_ptr() as *const c_char);
-        let flush_sym = dlsym(lib, b"XFlush\0".as_ptr() as *const c_char);
-        let close_sym = dlsym(lib, b"XCloseDisplay\0".as_ptr() as *const c_char);
-        if open_sym.is_null()
-            || root_sym.is_null()
-            || atom_sym.is_null()
-            || query_sym.is_null()
-            || ungrab_sym.is_null()
-            || send_sym.is_null()
-            || flush_sym.is_null()
-            || close_sym.is_null()
-        {
-            return;
-        }
-        let x_open: XOpenDisplayFn = std::mem::transmute(open_sym);
-        let x_root: XDefaultRootWindowFn = std::mem::transmute(root_sym);
-        let x_intern: XInternAtomFn = std::mem::transmute(atom_sym);
-        let x_query: XQueryPointerFn = std::mem::transmute(query_sym);
-        let x_ungrab: XUngrabPointerFn = std::mem::transmute(ungrab_sym);
-        let x_send: XSendEventFn = std::mem::transmute(send_sym);
-        let x_flush: XFlushFn = std::mem::transmute(flush_sym);
-        let x_close: XCloseDisplayFn = std::mem::transmute(close_sym);
-
-        let dpy = x_open(std::ptr::null());
-        if dpy.is_null() {
-            return;
-        }
-        let root = x_root(dpy);
-        let moveresize_atom =
-            x_intern(dpy, b"_NET_WM_MOVERESIZE\0".as_ptr() as *const c_char, 0);
-        if moveresize_atom != 0 {
-            let mut root_ret: c_ulong = 0;
-            let mut child_ret: c_ulong = 0;
-            let mut root_x: c_int = 0;
-            let mut root_y: c_int = 0;
-            let mut win_x: c_int = 0;
-            let mut win_y: c_int = 0;
-            let mut mask: c_uint = 0;
-            if x_query(
-                dpy,
-                root,
-                &mut root_ret,
-                &mut child_ret,
-                &mut root_x,
-                &mut root_y,
-                &mut win_x,
-                &mut win_y,
-                &mut mask,
-            ) != 0
-            {
-                x_ungrab(dpy, 0);
-                let mut raw_event = [0 as c_long; 24];
-                let ev = XClientMessageEvent {
-                    type_: 33, // ClientMessage
-                    serial: 0,
-                    send_event: 1,
-                    display: dpy,
-                    window: xid as c_ulong,
-                    message_type: moveresize_atom,
-                    format: 32,
-                    data: [
-                        root_x as c_long,
-                        root_y as c_long,
-                        8, // _NET_WM_MOVERESIZE_MOVE
-                        1, // Button1
-                        1, // Source indication: application
-                    ],
-                };
-                std::ptr::copy_nonoverlapping(
-                    &ev as *const XClientMessageEvent as *const u8,
-                    raw_event.as_mut_ptr() as *mut u8,
-                    std::mem::size_of::<XClientMessageEvent>(),
-                );
-                // SubstructureRedirectMask (1<<20) | SubstructureNotifyMask (1<<19)
-                x_send(
-                    dpy,
-                    root,
-                    0,
-                    (1 << 20) | (1 << 19),
-                    raw_event.as_mut_ptr() as *mut c_void,
-                );
-                x_flush(dpy);
-            }
         }
         x_close(dpy);
     }
