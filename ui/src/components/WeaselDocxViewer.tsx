@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { renderAsync } from 'docx-preview';
 import { useViewerNavigation } from '../hooks/useViewerNavigation';
 import {
@@ -43,6 +43,46 @@ export const WeaselDocxViewer: React.FC<WeaselDocxViewerProps> = ({
   const [sandboxHtml, setSandboxHtml] = useState<string>('');
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingScrollAnchorRef = useRef<{
+    ratioY: number;
+    ratioX: number;
+    anchorY: number;
+    anchorX: number;
+  } | null>(null);
+
+  const updateScale = useCallback(
+    (updater: number | ((s: number) => number), clientX?: number, clientY?: number) => {
+      setScale((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        if (next !== prev && !pendingScrollAnchorRef.current) {
+          const vp = viewportRef.current;
+          if (vp && vp.scrollHeight > 0) {
+            const vpRect = vp.getBoundingClientRect();
+            const anchorY = clientY != null ? clientY - vpRect.top : vp.clientHeight / 2;
+            const anchorX = clientX != null ? clientX - vpRect.left : vp.clientWidth / 2;
+            pendingScrollAnchorRef.current = {
+              ratioY: (vp.scrollTop + anchorY) / vp.scrollHeight,
+              ratioX: vp.scrollWidth > 0 ? (vp.scrollLeft + anchorX) / vp.scrollWidth : 0.5,
+              anchorY,
+              anchorX,
+            };
+          }
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current;
+    if (!anchor) return;
+    pendingScrollAnchorRef.current = null;
+    const vp = viewportRef.current;
+    if (!vp) return;
+    vp.scrollTop = Math.max(0, anchor.ratioY * vp.scrollHeight - anchor.anchorY);
+    vp.scrollLeft = Math.max(0, anchor.ratioX * vp.scrollWidth - anchor.anchorX);
+  }, [scale]);
 
   const fileName = extractFilename(sourceUrl);
   const apiUrl = `/api/pdf?src=${encodeURIComponent(sourceUrl)}`;
@@ -127,13 +167,13 @@ export const WeaselDocxViewer: React.FC<WeaselDocxViewerProps> = ({
       const ctrl = e.ctrlKey || e.metaKey;
       if (ctrl && (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd')) {
         e.preventDefault();
-        setScale((s) => Math.min(3.0, Number((s + 0.1).toFixed(2))));
+        updateScale((s) => Math.min(3.0, Number((s + 0.1).toFixed(2))));
       } else if (ctrl && (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract')) {
         e.preventDefault();
-        setScale((s) => Math.max(0.5, Number((s - 0.1).toFixed(2))));
+        updateScale((s) => Math.max(0.5, Number((s - 0.1).toFixed(2))));
       } else if (ctrl && (e.key === '0' || e.code === 'Numpad0')) {
         e.preventDefault();
-        setScale(1.0);
+        updateScale(1.0);
       } else if (ctrl && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setSearchOpen(true);
@@ -145,10 +185,13 @@ export const WeaselDocxViewer: React.FC<WeaselDocxViewerProps> = ({
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
-        setScale((s) =>
-          e.deltaY < 0
-            ? Math.min(3.0, Number((s + 0.1).toFixed(2)))
-            : Math.max(0.5, Number((s - 0.1).toFixed(2)))
+        updateScale(
+          (s) =>
+            e.deltaY < 0
+              ? Math.min(3.0, Number((s + 0.1).toFixed(2)))
+              : Math.max(0.5, Number((s - 0.1).toFixed(2))),
+          e.clientX,
+          e.clientY
         );
       }
     };
@@ -159,7 +202,7 @@ export const WeaselDocxViewer: React.FC<WeaselDocxViewerProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       vp?.removeEventListener('wheel', onWheel);
     };
-  }, [searchOpen]);
+  }, [searchOpen, updateScale]);
 
   const handleFindNext = () => {
     const q = searchQuery.trim();
@@ -212,7 +255,7 @@ export const WeaselDocxViewer: React.FC<WeaselDocxViewerProps> = ({
           <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-1.5 py-1">
             <button
               type="button"
-              onClick={() => setScale((s) => Math.max(0.5, Number((s - 0.1).toFixed(2))))}
+              onClick={() => updateScale((s) => Math.max(0.5, Number((s - 0.1).toFixed(2))))}
               className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--v-muted)] hover:bg-white/10 hover:text-[var(--v-text)]"
               title="Uzaklaştır (Ctrl -)"
             >
@@ -220,7 +263,7 @@ export const WeaselDocxViewer: React.FC<WeaselDocxViewerProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setScale(1.0)}
+              onClick={() => updateScale(1.0)}
               className="px-1.5 font-mono text-[11px] text-[var(--v-text)] hover:text-[var(--v-accent-to)]"
               title="Varsayılan Yakınlaştırma (Ctrl 0)"
             >
@@ -228,7 +271,7 @@ export const WeaselDocxViewer: React.FC<WeaselDocxViewerProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setScale((s) => Math.min(3.0, Number((s + 0.1).toFixed(2))))}
+              onClick={() => updateScale((s) => Math.min(3.0, Number((s + 0.1).toFixed(2))))}
               className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--v-muted)] hover:bg-white/10 hover:text-[var(--v-text)]"
               title="Yakınlaştır (Ctrl +)"
             >

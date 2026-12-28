@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { useViewerNavigation } from '../hooks/useViewerNavigation';
@@ -65,20 +65,13 @@ const PdfPageItem: React.FC<PdfPageItemProps> = ({
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [inView, setInView] = useState(pageNum <= 3);
-  const [pageSize, setPageSize] = useState<{ w: number; h: number }>({
-    w: Math.floor(defaultWidth * scale),
-    h: Math.floor(defaultHeight * scale),
-  });
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
 
-  useEffect(() => {
-    const swapped = rotation === 90 || rotation === 270;
-    const bw = swapped ? defaultHeight : defaultWidth;
-    const bh = swapped ? defaultWidth : defaultHeight;
-    setPageSize({
-      w: Math.floor(bw * scale),
-      h: Math.floor(bh * scale),
-    });
-  }, [defaultWidth, defaultHeight, scale, rotation]);
+  const baseW = naturalSize?.w ?? defaultWidth;
+  const baseH = naturalSize?.h ?? defaultHeight;
+  const swapped = rotation === 90 || rotation === 270;
+  const cssW = Math.floor((swapped ? baseH : baseW) * scale);
+  const cssH = Math.floor((swapped ? baseW : baseH) * scale);
 
   useEffect(() => {
     const el = wrapperRef.current;
@@ -120,17 +113,17 @@ const PdfPageItem: React.FC<PdfPageItemProps> = ({
         if (!ctx) return;
 
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const cssViewport = page.getViewport({ scale, rotation });
+        const baseViewport = page.getViewport({ scale: 1, rotation: 0 });
         const renderViewport = page.getViewport({ scale: scale * dpr, rotation });
 
-        const cssW = Math.floor(cssViewport.width);
-        const cssH = Math.floor(cssViewport.height);
-        setPageSize({ w: cssW, h: cssH });
+        setNaturalSize((prev) =>
+          prev && Math.abs(prev.w - baseViewport.width) < 0.5 && Math.abs(prev.h - baseViewport.height) < 0.5
+            ? prev
+            : { w: baseViewport.width || defaultWidth, h: baseViewport.height || defaultHeight }
+        );
 
         canvas.width = Math.floor(renderViewport.width);
         canvas.height = Math.floor(renderViewport.height);
-        canvas.style.width = `${cssW}px`;
-        canvas.style.height = `${cssH}px`;
 
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -163,15 +156,15 @@ const PdfPageItem: React.FC<PdfPageItemProps> = ({
   return (
     <div
       ref={wrapperRef}
-      style={{ width: `${pageSize.w}px`, minHeight: `${pageSize.h}px` }}
-      className={`relative overflow-hidden rounded-lg bg-white shadow-[0_14px_40px_rgba(0,0,0,0.55)] transition-all ${
+      style={{ width: `${cssW}px`, height: `${cssH}px` }}
+      className={`relative overflow-hidden rounded-lg bg-white shadow-[0_14px_40px_rgba(0,0,0,0.55)] transition-shadow ${
         isMatch ? 'ring-2 ring-[var(--v-accent-solid)]' : 'ring-1 ring-white/10'
       }`}
     >
       <canvas
         ref={canvasRef}
         style={nightMode ? { filter: 'invert(0.88) hue-rotate(180deg)' } : undefined}
-        className="block"
+        className="block h-full w-full"
       />
     </div>
   );
@@ -204,6 +197,86 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const pageContainersRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const pendingZoomAnchorRef = useRef<{
+    pageNum: number;
+    relY: number;
+    relX: number;
+    anchorY: number;
+    anchorX: number;
+  } | null>(null);
+
+  const captureZoomAnchor = useCallback((clientX?: number, clientY?: number) => {
+    if (pendingZoomAnchorRef.current) return;
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const vpRect = vp.getBoundingClientRect();
+    const anchorY = clientY != null ? clientY - vpRect.top : vp.clientHeight / 2;
+    const anchorX = clientX != null ? clientX - vpRect.left : vp.clientWidth / 2;
+
+    let bestPage: number | null = null;
+    let bestRect: DOMRect | null = null;
+    let bestDist = Infinity;
+
+    for (const [pageNum, el] of pageContainersRef.current.entries()) {
+      const rect = el.getBoundingClientRect();
+      const top = rect.top - vpRect.top;
+      const bottom = rect.bottom - vpRect.top;
+      if (top <= anchorY && bottom >= anchorY) {
+        bestPage = pageNum;
+        bestRect = rect;
+        break;
+      }
+      const dist = Math.min(Math.abs(top - anchorY), Math.abs(bottom - anchorY));
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPage = pageNum;
+        bestRect = rect;
+      }
+    }
+
+    if (bestPage != null && bestRect) {
+      const top = bestRect.top - vpRect.top;
+      const left = bestRect.left - vpRect.left;
+      pendingZoomAnchorRef.current = {
+        pageNum: bestPage,
+        relY: bestRect.height > 0 ? (anchorY - top) / bestRect.height : 0,
+        relX: bestRect.width > 0 ? (anchorX - left) / bestRect.width : 0.5,
+        anchorY,
+        anchorX,
+      };
+    }
+  }, []);
+
+  const updateZoom = useCallback(
+    (updater: number | ((z: number) => number), clientX?: number, clientY?: number) => {
+      setZoom((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        if (next !== prev) {
+          captureZoomAnchor(clientX, clientY);
+        }
+        return next;
+      });
+    },
+    [captureZoomAnchor]
+  );
+
+  useLayoutEffect(() => {
+    const anchor = pendingZoomAnchorRef.current;
+    if (!anchor) return;
+    pendingZoomAnchorRef.current = null;
+    const vp = viewportRef.current;
+    const el = pageContainersRef.current.get(anchor.pageNum);
+    if (!vp || !el) return;
+
+    const vpRect = vp.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const targetY = elRect.top - vpRect.top + anchor.relY * elRect.height;
+    const targetX = elRect.left - vpRect.left + anchor.relX * elRect.width;
+
+    vp.scrollTop += targetY - anchor.anchorY;
+    vp.scrollLeft += targetX - anchor.anchorX;
+    setCurrentPage(anchor.pageNum);
+  }, [scale, rotation]);
 
   const fileName = extractFilename(sourceUrl);
   const apiUrl = `/api/pdf?src=${encodeURIComponent(sourceUrl)}`;
@@ -297,8 +370,8 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
     const swapped = rotation === 90 || rotation === 270;
     const bw = swapped ? baseSize.h : baseSize.w;
     const next = Math.max(0.25, Math.min(4.0, Number((avail / (bw * PDF_DPI_RATIO)).toFixed(2))));
-    setZoom(next);
-  }, [baseSize, rotation]);
+    updateZoom(next);
+  }, [baseSize, rotation, updateZoom]);
 
   useViewerNavigation({
     viewportRef,
@@ -313,13 +386,13 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
       const ctrl = e.ctrlKey || e.metaKey;
       if (ctrl && (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd')) {
         e.preventDefault();
-        setZoom((z) => Math.min(4.0, Number((z + 0.15).toFixed(2))));
+        updateZoom((z) => Math.min(4.0, Number((z + 0.15).toFixed(2))));
       } else if (ctrl && (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract')) {
         e.preventDefault();
-        setZoom((z) => Math.max(0.25, Number((z - 0.15).toFixed(2))));
+        updateZoom((z) => Math.max(0.25, Number((z - 0.15).toFixed(2))));
       } else if (ctrl && (e.key === '0' || e.code === 'Numpad0')) {
         e.preventDefault();
-        setZoom(1.0);
+        updateZoom(1.0);
       } else if (ctrl && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setSearchOpen(true);
@@ -332,10 +405,13 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
-        setZoom((z) =>
-          e.deltaY < 0
-            ? Math.min(4.0, Number((z + 0.1).toFixed(2)))
-            : Math.max(0.25, Number((z - 0.1).toFixed(2)))
+        updateZoom(
+          (z) =>
+            e.deltaY < 0
+              ? Math.min(4.0, Number((z + 0.1).toFixed(2)))
+              : Math.max(0.25, Number((z - 0.1).toFixed(2))),
+          e.clientX,
+          e.clientY
         );
       }
     };
@@ -346,7 +422,7 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       vp?.removeEventListener('wheel', onWheel);
     };
-  }, [searchOpen]);
+  }, [searchOpen, updateZoom]);
 
   // Full-document PDF text search
   const runSearch = async (query: string) => {
@@ -477,7 +553,7 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
           <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-1.5 py-1">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.25, Number((z - 0.15).toFixed(2))))}
+              onClick={() => updateZoom((z) => Math.max(0.25, Number((z - 0.15).toFixed(2))))}
               className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--v-muted)] hover:bg-white/10 hover:text-[var(--v-text)]"
               title="Uzaklaştır (Ctrl -)"
             >
@@ -485,7 +561,7 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setZoom(1.0)}
+              onClick={() => updateZoom(1.0)}
               className="px-1.5 font-mono text-[11px] text-[var(--v-text)] hover:text-[var(--v-accent-to)]"
               title="Varsayılan Yakınlaştırma (Ctrl 0)"
             >
@@ -493,7 +569,7 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(4.0, Number((z + 0.15).toFixed(2))))}
+              onClick={() => updateZoom((z) => Math.min(4.0, Number((z + 0.15).toFixed(2))))}
               className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--v-muted)] hover:bg-white/10 hover:text-[var(--v-text)]"
               title="Yakınlaştır (Ctrl +)"
             >
@@ -512,7 +588,10 @@ export const WeaselPdfViewer: React.FC<WeaselPdfViewerProps> = ({
 
           <button
             type="button"
-            onClick={() => setRotation((r) => (r + 90) % 360)}
+            onClick={() => {
+              captureZoomAnchor();
+              setRotation((r) => (r + 90) % 360);
+            }}
             className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-[var(--v-muted)] hover:bg-white/10 hover:text-[var(--v-text)]"
             title="90° Döndür"
           >
