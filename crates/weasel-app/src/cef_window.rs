@@ -3440,9 +3440,12 @@ wrap_app! {
                 ("enable-smooth-scrolling", None),
                 ("autoplay-policy", Some("no-user-gesture-required")),
                 ("disable-blink-features", Some("AutomationControlled")),
+                // Disable WaylandWpColorManagerV1 (in addition to legacy WaylandColorManagement)
+                // so Chromium/CEF 158 does not bind wp_color_manager_v1 and trigger Hyprland
+                // HDR/10-bit monitor bit-depth errors or modeset timeouts on Super+F fullscreen.
                 (
                     "disable-features",
-                    Some("Vulkan,WaylandColorManagement,GlicActor,ActorUi"),
+                    Some("Vulkan,WaylandColorManagement,WaylandWpColorManagerV1,GlicActor,ActorUi"),
                 ),
                 ("force-webrtc-ip-handling-policy", Some("default_public_interface_only")),
                 ("disable-background-mode", None),
