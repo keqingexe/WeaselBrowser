@@ -3493,9 +3493,7 @@ wrap_app! {
                 let has_x11_display = std::env::var("DISPLAY")
                     .map(|v| !v.trim().is_empty())
                     .unwrap_or(false);
-                let has_wayland_display = std::env::var("WAYLAND_DISPLAY")
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false);
+                let has_wayland_display = has_live_wayland_socket();
                 let mut using_wayland = false;
                 if let Ok(custom_ozone) = std::env::var("WEASEL_OZONE_PLATFORM") {
                     let trimmed = custom_ozone.trim();
@@ -6534,13 +6532,42 @@ fn activate_linux_x11_window(xid: u64) {
 }
 
 #[cfg(target_os = "linux")]
+fn has_live_wayland_socket() -> bool {
+    let Ok(display) = std::env::var("WAYLAND_DISPLAY") else {
+        return false;
+    };
+    let display = display.trim();
+    if display.is_empty() {
+        return false;
+    }
+    let candidate = if display.starts_with('/') {
+        PathBuf::from(display)
+    } else if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let rt = runtime_dir.trim();
+        if rt.is_empty() {
+            return false;
+        }
+        PathBuf::from(rt).join(display)
+    } else {
+        return false;
+    };
+    candidate.exists()
+}
+
+#[cfg(target_os = "linux")]
 fn has_linux_dri_render_node() -> bool {
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
         return false;
     };
     entries.flatten().any(|e| {
         let name = e.file_name().to_string_lossy().to_string();
-        name.starts_with("renderD") || name.starts_with("card")
+        if !(name.starts_with("renderD") || name.starts_with("card")) {
+            return false;
+        }
+        // Verify the current user can actually open the DRM node; on Arch/Gentoo/Void/
+        // containers where the user lacks `render`/`video` group access, trying hardware
+        // EGL produces a black screen instead of falling back cleanly to SwiftShader.
+        std::fs::OpenOptions::new().read(true).open(e.path()).is_ok()
     })
 }
 
@@ -6635,12 +6662,15 @@ fn linux_should_enable_sandbox() -> bool {
             return false;
         }
     }
-    // Ubuntu 24.04+ restricts unprivileged user namespaces via AppArmor by default.
-    if let Ok(val) =
-        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-    {
-        if val.trim() == "1" {
-            return false;
+    // Ubuntu 24.04+ and AppArmor-enforcing kernels restrict unprivileged user namespaces.
+    for sysctl in [
+        "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+        "/proc/sys/kernel/apparmor_restrict_unprivileged_unconfined",
+    ] {
+        if let Ok(val) = std::fs::read_to_string(sysctl) {
+            if val.trim() == "1" {
+                return false;
+            }
         }
     }
     true

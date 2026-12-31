@@ -1084,12 +1084,18 @@ where
         InstallKind::LinuxDeb => {
             #[cfg(target_os = "linux")]
             {
+                let path_str = dest_path.to_string_lossy().to_string();
                 let installed = Command::new("pkexec")
-                    .args(["apt-get", "install", "-y", &dest_path.to_string_lossy()])
+                    .args(["apt-get", "install", "-y", "--allow-downgrades", &path_str])
                     .status()
                     .map(|s| s.success())
-                    .unwrap_or(false);
-                updater_log(&format!("apt-get install sonucu: {}", if installed { "BAŞARILI" } else { "BAŞARISIZ (dosya açılıyor)" }));
+                    .unwrap_or(false)
+                    || Command::new("pkexec")
+                        .args(["dpkg", "-i", &path_str])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                updater_log(&format!("apt-get/dpkg install sonucu: {}", if installed { "BAŞARILI" } else { "BAŞARISIZ (dosya açılıyor)" }));
                 if installed {
                     let _ = Command::new("weasel-browser").spawn();
                     std::process::exit(0);
@@ -1103,10 +1109,15 @@ where
             {
                 let path_str = dest_path.to_string_lossy().to_string();
                 let installed = Command::new("pkexec")
-                    .args(["dnf", "install", "-y", &path_str])
+                    .args(["dnf5", "install", "-y", &path_str])
                     .status()
                     .map(|s| s.success())
                     .unwrap_or(false)
+                    || Command::new("pkexec")
+                        .args(["dnf", "install", "-y", &path_str])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
                     || Command::new("pkexec")
                         .args(["zypper", "--non-interactive", "install", "--allow-unsigned-rpm", &path_str])
                         .status()
@@ -1118,7 +1129,7 @@ where
                         .map(|s| s.success())
                         .unwrap_or(false);
                 updater_log(&format!(
-                    "rpm/dnf install sonucu: {}",
+                    "rpm/dnf/zypper install sonucu: {}",
                     if installed { "BAŞARILI" } else { "BAŞARISIZ (dosya açılıyor)" }
                 ));
                 if installed {
