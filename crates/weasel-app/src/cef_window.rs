@@ -36,6 +36,15 @@ struct CefShieldConfig {
 
 static CEF_SHIELD_CFG: OnceLock<Mutex<CefShieldConfig>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
+static ACTIVE_OZONE_WAYLAND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn is_linux_wayland_ozone() -> bool {
+    ACTIVE_OZONE_WAYLAND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn cef_shield_cfg() -> &'static Mutex<CefShieldConfig> {
     CEF_SHIELD_CFG.get_or_init(|| {
         Mutex::new(CefShieldConfig {
@@ -3487,20 +3496,29 @@ wrap_app! {
                 let has_wayland_display = std::env::var("WAYLAND_DISPLAY")
                     .map(|v| !v.trim().is_empty())
                     .unwrap_or(false);
+                let mut using_wayland = false;
                 if let Ok(custom_ozone) = std::env::var("WEASEL_OZONE_PLATFORM") {
-                    if !custom_ozone.trim().is_empty() {
+                    let trimmed = custom_ozone.trim();
+                    if !trimmed.is_empty() {
+                        using_wayland = trimmed.eq_ignore_ascii_case("wayland");
                         let k = CefString::from("ozone-platform");
-                        let v = CefString::from(custom_ozone.trim());
+                        let v = CefString::from(trimmed);
                         cmd.append_switch_with_value(Some(&k), Some(&v));
                     }
-                } else if has_x11_display {
-                    // Use XWayland/X11 for rock-solid CEF Views fullscreen (Hyprland Super+F)
-                    // without Wayland color-management bit-depth warnings or input freeze.
-                    switches.push(("ozone-platform", Some("x11")));
                 } else if has_wayland_display {
+                    // Prefer native Wayland on Wayland compositors (Hyprland, KDE, GNOME, Sway)
+                    // so frameless window dragging uses native xdg_toplevel.move instead of
+                    // XWayland _NET_WM_MOVERESIZE (which Hyprland ignores).
+                    using_wayland = true;
                     switches.push(("ozone-platform", Some("wayland")));
+                } else if has_x11_display {
+                    switches.push(("ozone-platform", Some("x11")));
                 } else {
                     switches.push(("ozone-platform-hint", Some("auto")));
+                }
+                ACTIVE_OZONE_WAYLAND.store(using_wayland, std::sync::atomic::Ordering::Relaxed);
+                if using_wayland {
+                    switches.push(("disable-vulkan", None));
                 }
             }
             for (name, val) in switches {
@@ -3645,7 +3663,7 @@ wrap_browser_process_handler! {
                     w.show();
                     w.activate();
                     #[cfg(target_os = "linux")]
-                    {
+                    if !is_linux_wayland_ozone() {
                         let xid = w.window_handle() as u64;
                         if xid != 0 {
                             activate_linux_x11_window(xid);
@@ -6263,7 +6281,7 @@ wrap_window_delegate! {
             }
 
             #[cfg(target_os = "linux")]
-            {
+            if !is_linux_wayland_ozone() {
                 let xid = window.window_handle() as u64;
                 if xid != 0 {
                     set_linux_x11_wm_class(xid);
