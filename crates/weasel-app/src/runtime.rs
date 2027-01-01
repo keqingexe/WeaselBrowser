@@ -1191,9 +1191,83 @@ fn download_widevine_from_google() -> Value {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn classify_linux_process(
+    proc_dir: &std::path::Path,
+    pid: u32,
+    my_pid: u32,
+    cmdline: &str,
+) -> &'static str {
+    if pid == my_pid {
+        return "browser";
+    }
+    if cmdline.contains("--type=renderer") {
+        return "renderer";
+    }
+    if cmdline.contains("--type=gpu-process") {
+        return "gpu";
+    }
+    if cmdline.contains("--type=utility") {
+        return "utility";
+    }
+    // On Linux with Chromium Zygote enabled, forked child processes often keep
+    // the zygote's /proc/<pid>/cmdline. Classify reliably via kernel thread names.
+    let mut thread_count: usize = 0;
+    let mut has_browser_io = false;
+    let mut has_gpu = false;
+    let mut has_utility = false;
+    let mut has_renderer = false;
+    if let Ok(tasks) = std::fs::read_dir(proc_dir.join("task")) {
+        for task in tasks.flatten() {
+            thread_count += 1;
+            let Ok(tcomm_raw) = std::fs::read_to_string(task.path().join("comm")) else {
+                continue;
+            };
+            let tcomm = tcomm_raw.trim();
+            if tcomm == "Chrome_IOThread" || tcomm == "CrBrowserMain" {
+                has_browser_io = true;
+            } else if tcomm.starts_with("VizCompositor")
+                || tcomm == "GpuMemoryThread"
+                || tcomm == "CrGpuMain"
+                || tcomm == "GpuWatchdog"
+            {
+                has_gpu = true;
+            } else if tcomm == "NetworkService"
+                || tcomm == "AudioThread"
+                || tcomm == "StorageService"
+            {
+                has_utility = true;
+            } else if tcomm == "Chrome_ChildIOT"
+                || tcomm == "Compositor"
+                || tcomm.starts_with("CompositorTile")
+                || tcomm.starts_with("V8 DefaultWork")
+                || tcomm.starts_with("DedicatedWorker")
+                || tcomm.starts_with("ServiceWorker")
+                || tcomm == "Blink"
+            {
+                has_renderer = true;
+            }
+        }
+    }
+    if has_browser_io {
+        "browser"
+    } else if has_gpu {
+        "gpu"
+    } else if has_utility {
+        "utility"
+    } else if has_renderer {
+        "renderer"
+    } else if cmdline.contains("--type=zygote") || thread_count <= 3 {
+        "zygote"
+    } else {
+        "renderer"
+    }
+}
+
 fn collect_system_memory_stats() -> Value {
     #[cfg(target_os = "linux")]
     {
+        let my_pid = std::process::id();
         let mut total_pss_kb: u64 = 0;
         let mut total_rss_kb: u64 = 0;
         let mut renderer_pss_kb: u64 = 0;
@@ -1215,19 +1289,14 @@ fn collect_system_memory_stats() -> Value {
                     continue;
                 }
                 process_count += 1;
+                let pid = pid_str.parse::<u32>().unwrap_or(0);
                 let cmdline = std::fs::read(entry.path().join("cmdline"))
                     .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
                     .unwrap_or_default();
-                let kind = if cmdline.contains("--type=renderer") {
+                let kind = classify_linux_process(&entry.path(), pid, my_pid, &cmdline);
+                if kind == "renderer" {
                     renderer_count += 1;
-                    "renderer"
-                } else if cmdline.contains("--type=gpu-process") {
-                    "gpu"
-                } else if cmdline.contains("--type=utility") {
-                    "utility"
-                } else {
-                    "browser"
-                };
+                }
                 let mut proc_pss_kb: u64 = 0;
                 let mut proc_rss_kb: u64 = 0;
                 if let Ok(rollup) = std::fs::read_to_string(entry.path().join("smaps_rollup")) {
@@ -1250,7 +1319,7 @@ fn collect_system_memory_stats() -> Value {
                 }
                 let proc_pss_mb = (proc_pss_kb as f64 / 1024.0 * 10.0).round() / 10.0;
                 processes.push(json!({
-                    "pid": pid_str.parse::<u32>().unwrap_or(0),
+                    "pid": pid,
                     "kind": kind,
                     "pssMb": proc_pss_mb
                 }));

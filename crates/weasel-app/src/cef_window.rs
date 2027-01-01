@@ -208,10 +208,12 @@ struct CefAppState {
     popover_view: Option<BrowserView>,
     popover_overlay: Option<OverlayController>,
     popover_kind: Option<String>,
+    popover_loaded: bool,
     popover_bounds: Rect,
     omnibox_view: Option<BrowserView>,
     omnibox_overlay: Option<OverlayController>,
     omnibox_open: bool,
+    omnibox_loaded: bool,
     omnibox_bounds: Rect,
     glance_panel: Option<Panel>,
     glance_overlay: Option<OverlayController>,
@@ -264,10 +266,12 @@ impl Default for CefAppState {
             popover_view: None,
             popover_overlay: None,
             popover_kind: None,
+            popover_loaded: false,
             popover_bounds: HIDDEN_POPOVER_RECT,
             omnibox_view: None,
             omnibox_overlay: None,
             omnibox_open: false,
+            omnibox_loaded: false,
             omnibox_bounds: HIDDEN_POPOVER_RECT,
             glance_panel: None,
             glance_overlay: None,
@@ -1413,14 +1417,17 @@ fn show_floating_popover(kind: &str, dx: i32, dy: i32, w: i32, h: i32) {
         height: h,
     };
 
-    let (port, existing_view, existing_overlay, main_win) = CEF_STATE.with(|cell| {
+    let (port, existing_view, existing_overlay, was_loaded, main_win) = CEF_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.popover_bounds = target.clone();
         st.popover_kind = Some(kind.to_string());
+        let loaded = st.popover_loaded;
+        st.popover_loaded = true;
         (
             st.server_port,
             st.popover_view.clone(),
             st.popover_overlay.clone(),
+            loaded,
             st.window.clone(),
         )
     });
@@ -1445,10 +1452,17 @@ fn show_floating_popover(kind: &str, dx: i32, dy: i32, w: i32, h: i32) {
                 host.invalidate(PaintElementType::VIEW);
             }
             if let Some(frame) = browser.main_frame() {
-                let js = format!("window.__WEASEL_POPOVER_SWITCH__?.({:?});", kind);
-                let code = CefString::from(js.as_str());
-                let u = CefString::from("");
-                frame.execute_java_script(Some(&code), Some(&u), 0);
+                if was_loaded {
+                    let js = format!("window.__WEASEL_POPOVER_SWITCH__?.({:?});", kind);
+                    let code = CefString::from(js.as_str());
+                    let u = CefString::from("");
+                    frame.execute_java_script(Some(&code), Some(&u), 0);
+                } else {
+                    let boot = crate::server::ui_bootstrap_secret();
+                    let url_str = format!("http://127.0.0.1:{port}/?popover={kind}&ui_boot={boot}");
+                    let u = CefString::from(url_str.as_str());
+                    frame.load_url(Some(&u));
+                }
             }
         }
         return;
@@ -1525,16 +1539,19 @@ fn show_omnibox_popover(dx: i32, dy: i32, w: i32, h: i32, payload: &Value) {
         height: h,
     };
 
-    let (port, bounds_changed, existing_view, existing_overlay, main_win) = CEF_STATE.with(|cell| {
+    let (port, bounds_changed, existing_view, existing_overlay, was_loaded, main_win) = CEF_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         let changed = !st.omnibox_open || !rect_eq(&st.omnibox_bounds, &target);
         st.omnibox_bounds = target.clone();
         st.omnibox_open = true;
+        let loaded = st.omnibox_loaded;
+        st.omnibox_loaded = true;
         (
             st.server_port,
             changed,
             st.omnibox_view.clone(),
             st.omnibox_overlay.clone(),
+            loaded,
             st.window.clone(),
         )
     });
@@ -1559,10 +1576,17 @@ fn show_omnibox_popover(dx: i32, dy: i32, w: i32, h: i32, payload: &Value) {
                 }
             }
             if let Some(frame) = browser.main_frame() {
-                let js = format!("window.__WEASEL_OMNIBOX_UPDATE__?.({});", payload);
-                let code = CefString::from(js.as_str());
-                let u = CefString::from("");
-                frame.execute_java_script(Some(&code), Some(&u), 0);
+                if was_loaded {
+                    let js = format!("window.__WEASEL_OMNIBOX_UPDATE__?.({});", payload);
+                    let code = CefString::from(js.as_str());
+                    let u = CefString::from("");
+                    frame.execute_java_script(Some(&code), Some(&u), 0);
+                } else {
+                    let boot = crate::server::ui_bootstrap_secret();
+                    let url_str = format!("http://127.0.0.1:{port}/?popover=omnibox&ui_boot={boot}");
+                    let u = CefString::from(url_str.as_str());
+                    frame.load_url(Some(&u));
+                }
             }
         }
         return;
@@ -2246,6 +2270,7 @@ fn handle_cef_ipc_on_ui(cmd: IpcCommand) {
                 let threshold = std::time::Duration::from_secs(15 * 60);
                 let mut slept: Vec<String> = Vec::new();
                 let mut detached_views: Vec<(BrowserView, Option<Panel>, Option<Window>)> = Vec::new();
+                let mut unload_views: Vec<BrowserView> = Vec::new();
                 CEF_STATE.with(|c| {
                     let mut st = c.borrow_mut();
                     let now = Instant::now();
@@ -2271,7 +2296,28 @@ fn handle_cef_ipc_on_ui(cmd: IpcCommand) {
                             slept.push(id);
                         }
                     }
+                    // Release React/V8 heap of idle hidden popover & omnibox overlays
+                    if st.popover_kind.is_none() && st.popover_loaded {
+                        if let Some(pv) = st.popover_view.clone() {
+                            st.popover_loaded = false;
+                            unload_views.push(pv);
+                        }
+                    }
+                    if !st.omnibox_open && st.omnibox_loaded {
+                        if let Some(ov) = st.omnibox_view.clone() {
+                            st.omnibox_loaded = false;
+                            unload_views.push(ov);
+                        }
+                    }
                 });
+                for bv in unload_views {
+                    if let Some(browser) = bv.browser() {
+                        if let Some(frame) = browser.main_frame() {
+                            let blank = CefString::from("about:blank");
+                            frame.load_url(Some(&blank));
+                        }
+                    }
+                }
                 for (bv, panel_opt, win_opt) in detached_views {
                     destroy_tab_browser_view(bv, panel_opt, win_opt);
                 }
@@ -6160,11 +6206,10 @@ wrap_window_delegate! {
                 // lays out ui_view to full window size — never stretching tabs, glance, or popovers!
                 let mut view: View = bv.into();
                 window.add_child_view(Some(&mut view));
-                let port = CEF_STATE.with(|c| {
+                CEF_STATE.with(|c| {
                     let mut st = c.borrow_mut();
                     st.window = Some(window.clone());
                     st.ui_view = Some(bv.clone());
-                    st.server_port
                 });
 
                 // 1. Content overlay hosting all tab BrowserViews inside a FillLayout Panel
@@ -6194,72 +6239,10 @@ wrap_window_delegate! {
                     });
                 }
 
-                // 3. Popover overlay added LAST so it always floats at the highest Z-order
-                //    above ui_view, content_overlay, and glance_overlay — completely isolated
-                //    from CefWindow's FillLayout and tab BrowserViews.
-                let boot = crate::server::ui_bootstrap_secret();
-                let pop_url = format!("http://127.0.0.1:{port}/?popover=media&ui_boot={boot}");
-                let mut pop_client = WeaselUiClient::new();
-                let u = CefString::from(pop_url.as_str());
-                let pop_settings = BrowserSettings {
-                    background_color: 0,
-                    ..Default::default()
-                };
-                let mut pop_delegate = WeaselPopoverViewDelegate::new();
-                if let Some(pv) = cef::browser_view_create(
-                    Some(&mut pop_client),
-                    Some(&u),
-                    Some(&pop_settings),
-                    None,
-                    None,
-                    Some(&mut pop_delegate),
-                ) {
-                    pv.set_background_color(0);
-                    let mut pview: View = (&pv).into();
-                    let po = window.add_overlay_view(Some(&mut pview), DockingMode::CUSTOM, 1);
-                    if let Some(ref overlay) = po {
-                        overlay.set_bounds(Some(&HIDDEN_POPOVER_RECT));
-                        overlay.set_visible(0);
-                    }
-                    CEF_STATE.with(|c| {
-                        let mut st = c.borrow_mut();
-                        st.popover_view = Some(pv);
-                        st.popover_overlay = po;
-                    });
-                }
-
-                // 4. Dedicated non-activatable (can_activate = 0) Omnibox overlay so showing
-                //    URL suggestions never activates a child widget or steals keyboard focus
-                //    from TopAddressBar's <input> inside ui_view, while still receiving clicks.
-                let omni_url = format!("http://127.0.0.1:{port}/?popover=omnibox&ui_boot={boot}");
-                let mut omni_client = WeaselUiClient::new();
-                let omni_u = CefString::from(omni_url.as_str());
-                let omni_settings = BrowserSettings {
-                    background_color: 0,
-                    ..Default::default()
-                };
-                let mut omni_delegate = WeaselOmniboxViewDelegate::new();
-                if let Some(ov) = cef::browser_view_create(
-                    Some(&mut omni_client),
-                    Some(&omni_u),
-                    Some(&omni_settings),
-                    None,
-                    None,
-                    Some(&mut omni_delegate),
-                ) {
-                    ov.set_background_color(0);
-                    let mut oview: View = (&ov).into();
-                    let oo = window.add_overlay_view(Some(&mut oview), DockingMode::CUSTOM, 0);
-                    if let Some(ref overlay) = oo {
-                        overlay.set_bounds(Some(&HIDDEN_POPOVER_RECT));
-                        overlay.set_visible(0);
-                    }
-                    CEF_STATE.with(|c| {
-                        let mut st = c.borrow_mut();
-                        st.omnibox_view = Some(ov);
-                        st.omnibox_overlay = oo;
-                    });
-                }
+                // 3 & 4. Floating popover & omnibox overlays are created lazily on first
+                //        open (inside show_floating_popover / show_omnibox_popover) and
+                //        unloaded to about:blank when idle so Weasel does not keep two extra
+                //        React renderer processes alive in the background (~100-200 MB PSS).
             }
 
             // Apply saved normal bounds after adding child views so FillLayout never resets size.

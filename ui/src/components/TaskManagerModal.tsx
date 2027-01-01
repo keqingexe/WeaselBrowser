@@ -90,9 +90,9 @@ export const TaskManagerModal: React.FC<TaskManagerModalProps> = ({
         continue;
       }
       const isInternal = tab.url.startsWith('weasel://');
-      let w = isInternal ? 0.35 : 1.0;
-      if (tab.id === activeTabId) w += 0.45;
-      if (tab.hasActiveVideo || tab.isAudible) w += 0.65;
+      let w = isInternal ? 0.2 : 1.0;
+      if (tab.id === activeTabId && !isInternal) w += 0.35;
+      if (tab.hasActiveVideo || tab.isAudible) w += 0.55;
       weights.push({ id: tab.id, w });
     }
     const sumW = weights.reduce((acc, item) => acc + item.w, 0) || 1;
@@ -113,6 +113,7 @@ export const TaskManagerModal: React.FC<TaskManagerModalProps> = ({
     if (kind === 'gpu') return 'GPU';
     if (kind === 'renderer') return 'Renderer';
     if (kind === 'utility') return 'Network / Utility';
+    if (kind === 'zygote') return 'Sandbox / Zygote';
     return kind;
   };
 

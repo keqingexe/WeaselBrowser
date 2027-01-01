@@ -188,7 +188,7 @@ export const FloatingPopoverApp: React.FC<FloatingPopoverAppProps> = ({ kind: in
   const { t } = useTranslation();
 
   const [kind, setKind] = useState<PopoverKind>(initialKind);
-  const [isVisible, setIsVisible] = useState<boolean>(false);
+  const [isVisible, setIsVisible] = useState<boolean>(true);
   const [animKey, setAnimKey] = useState<number>(1);
   const [hidRequest, setHidRequest] = useState<HidChooserOpenHostEvent | null>(null);
   const [downloads, setDownloads] = useState<DownloadEntry[]>([]);
